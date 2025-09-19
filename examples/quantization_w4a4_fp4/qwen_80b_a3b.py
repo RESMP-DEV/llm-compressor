@@ -162,6 +162,37 @@ oneshot(
     output_dir=MODEL_ID.rstrip("/").split("/")[-1] + "-NVFP4",
 )
 
+# Safety pass: enforce equal global scales for Qwen3-Next MoE (gate_up vs down)
+def _unify_qwen3next_moe_scales(m):
+    updated = 0
+    for _, mod in m.named_modules():
+        gate_up = getattr(mod, "gate_up_proj", None)
+        down = getattr(mod, "down_proj", None)
+        if gate_up is None or down is None:
+            continue
+        try:
+            g1 = getattr(gate_up, "weight_global_scale", None)
+            g3 = getattr(down, "weight_global_scale", None)
+            if g1 is None or g3 is None:
+                continue
+            import torch
+            with torch.no_grad():
+                # Use the minimum for stability; shapes are [1] params
+                val = torch.min(torch.cat((g1.data.reshape(1), g3.data.reshape(1))))
+                g1.copy_(val)
+                g3.copy_(val)
+                updated += 1
+        except Exception:
+            pass
+    return updated
+
+try:
+    _cnt = _unify_qwen3next_moe_scales(model)
+    if _cnt:
+        print(f"Post-quant fix: unified MoE gate_up/down global scales in {_cnt} modules")
+except Exception as _e:
+    print("Post-quant MoE scale unification skipped:", _e)
+
 
 print("\n\n")
 print("========== SAMPLE GENERATION ==============")
