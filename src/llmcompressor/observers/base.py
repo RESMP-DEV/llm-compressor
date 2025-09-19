@@ -276,21 +276,21 @@ class Observer(InternalModule, RegistryMixin):
         forward passes. The count is aggregated in the
         _num_observed_tokens attribute of the class.
 
-        Note: The batch_tensor is expected to have two dimensions
-            (batch_size * sequence_length, num_features). This is the
-            general shape expected by the forward pass of the expert
-            layers in a MOE model. If the input tensor does not have
-            two dimensions, the _num_observed_tokens attribute will be set
-            to None.
+        Note: While MoE expert layers commonly receive 2D inputs of the form
+            (batch_size * sequence_length, num_features), other modules may pass
+            3D activations (batch_size, sequence_length, num_features). To support
+            both without spamming logs, this function will flatten all leading
+            dimensions into a single token dimension when ndim >= 2 and count
+            tokens accordingly. If ndim < 2, token counting is skipped.
         """
         if not isinstance(batch_tensor, Tensor):
             raise ValueError(f"Expected value to be a tensor, got {type(batch_tensor)}")
 
-        if batch_tensor.ndim != 2:
-            logger.debug(
-                "The input tensor is expected to have two dimensions "
-                "(batch_size * sequence_length, num_features). "
-                f"The input tensor has {batch_tensor.ndim} dimensions."
+        if batch_tensor.ndim < 2:
+            logger.bind(log_once=True).debug(
+                "The input tensor is expected to have at least two dimensions "
+                "(…, num_features). "
+                f"The input tensor has {batch_tensor.ndim} dimension(s)."
             )
             return
 
@@ -298,9 +298,13 @@ class Observer(InternalModule, RegistryMixin):
             # initialize the count
             self._num_observed_tokens = 0
 
-        # batch_tensor (batch_size * sequence_length, num_features)
-        # observed_tokens (batch_size * sequence_length)
-        observed_tokens, _ = batch_tensor.shape
+        # If input is 2D: (tokens, num_features)
+        # If input is 3D+: (d0, d1, ..., num_features) -> flatten leading dims
+        if batch_tensor.ndim > 2:
+            num_features = batch_tensor.shape[-1]
+            observed_tokens = int(batch_tensor.numel() // num_features)
+        else:
+            observed_tokens, _ = batch_tensor.shape
         self._num_observed_tokens += observed_tokens
 
     def reset(self):

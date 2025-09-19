@@ -132,11 +132,26 @@ def dispatch_for_generation(model: PreTrainedModel) -> PreTrainedModel:
         dtype=model.dtype,
         no_split_module_classes=no_split_module_classes,
     )
+    # Optional: disallow CPU offload entirely. Useful for formats that cannot run on
+    # CPU (e.g., NVFP4). Enable by setting env var LLM_COMPRESSOR_NO_CPU_OFFLOAD=true
+    no_cpu_offload = (
+        os.getenv("LLM_COMPRESSOR_NO_CPU_OFFLOAD", "false").lower() in {"1", "true", "yes"}
+    )
+    if no_cpu_offload and "cpu" in max_memory:
+        # Remove CPU budget so `infer_auto_device_map` will not place any module on CPU.
+        # This may raise an out-of-memory error if GPUs cannot hold the model.
+        max_memory = {k: v for k, v in max_memory.items() if k != "cpu"}
     device_map = infer_auto_device_map(
         model,
         dtype=model.dtype,
         max_memory=max_memory,
         no_split_module_classes=no_split_module_classes,
     )
+
+    if no_cpu_offload and any(str(v).lower() == "cpu" for v in device_map.values()):
+        raise RuntimeError(
+            "CPU offload detected in device_map but LLM_COMPRESSOR_NO_CPU_OFFLOAD is set. "
+            "Reduce sequence length, lower precision, or add GPUs so the model fits."
+        )
 
     return dispatch_model(model, device_map=device_map)

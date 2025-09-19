@@ -7,7 +7,7 @@ neural network compression workflows. Supports specialized quantization
 strategies like NVFP4.
 """
 
-from typing import List
+from typing import List, Tuple
 
 import torch
 from compressed_tensors.quantization import QuantizationStrategy
@@ -30,16 +30,32 @@ def update_fused_layer_weight_global_scales(submodule: torch.nn.Module):
     """
 
     def _is_attention_module(module: Module):
-        return "attention" in module.__class__.__name__.lower() and (
+        name = module.__class__.__name__.lower()
+        # Broaden detection to support Qwen3-Next hybrid attention variants
+        attn_like = "attention" in name or "gateddeltanet" in name or "gatedattention" in name
+        return attn_like and (
             hasattr(module, "k_proj")
             or hasattr(module, "v_proj")
+            or hasattr(module, "q_proj")
             or hasattr(module, "qkv_proj")
+            or hasattr(module, "kv_proj")
+            or hasattr(module, "qk_proj")
         )
 
     def _is_mlp_module(module: Module):
         return "mlp" in module.__class__.__name__.lower() and (
             hasattr(module, "gate_proj") or hasattr(module, "up_proj")
         )
+
+    def _is_qwen3next_moe_mlp(module: Module) -> bool:
+        """Detect Qwen3-Next MoE expert MLPs that use fused gate_up + down.
+
+        Many Qwen3-Next variants expose a fused "gate_up_proj" and a
+        separate "down_proj" inside each expert. For NVFP4 MoE in vLLM,
+        w1 (gate_up) and w3 (down) global scales must match; otherwise
+        accuracy can degrade severely.
+        """
+        return hasattr(module, "gate_up_proj") and hasattr(module, "down_proj")
 
     def _valid_tensor_group_quant(layer_list: List[Linear]):
         """
@@ -60,32 +76,39 @@ def update_fused_layer_weight_global_scales(submodule: torch.nn.Module):
                 return False
         return True
 
-    if _is_attention_module(submodule):
-        # already fused/treated as one layer
-        if hasattr(submodule, "qkv_proj"):
-            return
-
-        if not _valid_tensor_group_quant(
-            [submodule.q_proj, submodule.v_proj, submodule.k_proj]
+    def _collect_attention_linears(module: Module) -> List[Linear]:
+        # Find known projection variants across attention implementations
+        candidates: List[Tuple[str, Linear]] = []
+        for name in (
+            "q_proj",
+            "k_proj",
+            "v_proj",
+            "qkv_proj",
+            "kv_proj",
+            "qk_proj",
         ):
-            return
+            if hasattr(module, name):
+                layer = getattr(module, name)
+                if isinstance(layer, Linear):
+                    candidates.append((name, layer))
+        # If a fused qkv exists, nothing to fuse
+        if any(n == "qkv_proj" for n, _ in candidates):
+            return []
+        return [l for _, l in candidates]
 
-        with align_modules([submodule.q_proj, submodule.v_proj, submodule.k_proj]):
-            global_scale = torch.min(
-                torch.cat(
-                    (
-                        submodule.q_proj.weight_global_scale.data,
-                        submodule.k_proj.weight_global_scale.data,
-                        submodule.v_proj.weight_global_scale.data,
-                    )
-                )
-            ).reshape([1])
-
-        update_parameter_data(submodule.k_proj, global_scale, "weight_global_scale")
-        update_parameter_data(submodule.q_proj, global_scale, "weight_global_scale")
-        update_parameter_data(submodule.v_proj, global_scale, "weight_global_scale")
-
-        del global_scale
+    if _is_attention_module(submodule):
+        linears = _collect_attention_linears(submodule)
+        # Nothing to do if fewer than 2 linears or unsupported quant setup
+        if len(linears) < 2 or not _valid_tensor_group_quant(linears):
+            pass
+        else:
+            with align_modules(linears):
+                global_scale = torch.min(
+                    torch.cat(tuple(l.weight_global_scale.data for l in linears))
+                ).reshape([1])
+            for l in linears:
+                update_parameter_data(l, global_scale, "weight_global_scale")
+            del global_scale
 
     if _is_mlp_module(submodule):
         if not _valid_tensor_group_quant([submodule.gate_proj, submodule.up_proj]):
@@ -105,3 +128,40 @@ def update_fused_layer_weight_global_scales(submodule: torch.nn.Module):
         update_parameter_data(submodule.up_proj, global_scale, "weight_global_scale")
 
         del global_scale
+
+    # Align global scales for Qwen3-Next MoE expert MLPs (gate_up vs down)
+    if _is_qwen3next_moe_mlp(submodule):
+        gate_up = getattr(submodule, "gate_up_proj", None)
+        down = getattr(submodule, "down_proj", None)
+        if isinstance(gate_up, Linear) and isinstance(down, Linear):
+            if _valid_tensor_group_quant([gate_up, down]):
+                with align_modules([gate_up, down]):
+                    global_scale = torch.min(
+                        torch.cat(
+                            (
+                                gate_up.weight_global_scale.data,
+                                down.weight_global_scale.data,
+                            )
+                        )
+                    ).reshape([1])
+                update_parameter_data(gate_up, global_scale, "weight_global_scale")
+                update_parameter_data(down, global_scale, "weight_global_scale")
+                del global_scale
+
+    # Align base MLP gate vs down, if present (non-fused gate/up + down)
+    if hasattr(submodule, "down_proj") and (
+        hasattr(submodule, "gate_proj") or hasattr(submodule, "up_proj")
+    ):
+        pairs: List[Linear] = []
+        if hasattr(submodule, "gate_proj") and isinstance(submodule.gate_proj, Linear):
+            pairs.append(submodule.gate_proj)
+        if isinstance(submodule.down_proj, Linear):
+            pairs.append(submodule.down_proj)
+        if len(pairs) == 2 and _valid_tensor_group_quant(pairs):
+            with align_modules(pairs):
+                global_scale = torch.min(
+                    torch.cat(tuple(l.weight_global_scale.data for l in pairs))
+                ).reshape([1])
+            for l in pairs:
+                update_parameter_data(l, global_scale, "weight_global_scale")
+            del global_scale
